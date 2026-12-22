@@ -20,6 +20,7 @@ Prefer a browser? Use [gplaydl web](https://gplaydl.com), or view its
 - Compressed transfers when Google Play offers them (often 30-40% smaller)
 - Every APK verified against the SHA-256 Google Play declares for it
 - Language splits on demand, and re-runs fetch only what is missing
+- Optional one-file bundles (`.apks` / `.xapk` / `.apkm`) packed from the download
 - Pure-Python protobuf decoding
 - Live progress bars, plus `search`, `info` and `list-splits` for browsing
 
@@ -131,6 +132,8 @@ gplaydl download com.spotify.music -a wear   # Wear OS (watch) build
 gplaydl download com.whatsapp -v 231205015   # specific version code
 gplaydl download com.whatsapp -l de,fr,zh-CN # extra language splits
 gplaydl download com.whatsapp --no-splits    # skip split APKs
+gplaydl download com.whatsapp -b xapk          # also pack into .xapk (apks/apkm too)
+gplaydl pack ./apks -f apkm                    # pack an existing download folder
 gplaydl download com.whatsapp --no-extras    # skip OBB / asset packs
 gplaydl download com.whatsapp --dm           # also fetch the .dm metadata
 ```
@@ -156,6 +159,51 @@ compatible: 32-bit-only APKs are refused for 64-bit-only profiles, and
 Android 14+ profiles are not served APKs targeting very old SDKs. When that
 happens, gplaydl retries automatically with low-SDK multi-ABI device profiles
 until Google agrees to deliver.
+
+#### Bundling into one file (`.apks` / `.xapk` / `.apkm`)
+
+Pass `--bundle`/`-b` to `download` to also pack everything that was downloaded
+into a single bundle file next to the loose APKs (the loose files are kept, so
+incremental re-runs still work).
+
+```bash
+gplaydl download com.whatsapp -b xapk          # one .xapk
+gplaydl download com.whatsapp --bundle apks,xapk,apkm  # all three
+```
+
+Or pack a folder you downloaded earlier with the `pack` command:
+
+```bash
+gplaydl pack ./apks --format apkm              # bundle(s) land in ./apks
+gplaydl pack ./apks -f xapk -o ./bundles       # choose the output directory
+gplaydl pack com.whatsapp-231205015*.apk -f apks -o whatsapp.apks --version-name 2.31.8
+```
+
+| Extension | Style | Index file (at archive root) |
+|-----------|-------|------------------------------|
+| `.apks` | SAI (Split APKs Installer) style: `base.apk` + `split_<...>`.apk flat | `meta.sai_v2.json` |
+| `.xapk` | APKPure style: `<package>`.apk + `config.<...>`.apk flat, OBB under `Android/obb/<package>/` | `manifest.json` |
+| `.apkm` | APKMirror style: `base.apk` + `split_config.<...>`.apk flat | `info.json` |
+
+Notes:
+
+- Bundle name is `{package}-{vc}.apks|.xapk|.apkm` in the output directory.
+  If several version codes were downloaded (e.g. one build per ABI), one
+  bundle is written per version code.
+- All downloaded splits go in (including every ABI/language split from a
+  multi-arch run); split installers pick the ones a device needs, exactly
+  like APKPure/APKMirror universal bundles.
+- The `.dm` file is not bundle content in any of the three formats, so it
+  stays loose next to the bundle for `adb install-multiple`.
+- `.apks` here is the SAI-style backup format, not a bundletool APK set
+  (bundletool's `toc.pb` set covers every device variant built from an
+  AAB; a download only holds the splits Play delivered for the requested
+  architecture).
+- Containers are unsigned; the APKs inside keep their original Play
+  signatures. Unzip any of them and `adb install-multiple *.apk` works, and
+  SAI-style installers open all three. Split installers that only install
+  APKs will not place the OBB: push it to `Android/obb/<package>/` yourself
+  (an `.xapk` records that path in its manifest `expansions`).
 
 Apps that are invisible to phone profiles altogether (Android TV exclusives
 like `com.google.android.katniss`, Wear OS-only apps, or apps limited to one

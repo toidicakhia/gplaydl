@@ -1,4 +1,4 @@
-"""Typer CLI application: link, auth, download, info, search, list-splits."""
+"""Typer CLI application: link, auth, download, pack, info, search, list-splits."""
 
 from __future__ import annotations
 
@@ -31,6 +31,14 @@ from gplaydl.auth import (
     fetch_token,
     fetch_token_for_profile,
     save_auth,
+)
+from gplaydl.bundle import (
+    BUNDLE_FORMATS,
+    BundleError,
+    BundleMeta,
+    bundle_filename,
+    classify_files,
+    write_bundle,
 )
 from gplaydl.download import DownloadError, DownloadSpec, download_batch
 from gplaydl.onboarding import ensure_linked, link as run_link
@@ -253,6 +261,12 @@ def download(
     no_splits: bool = typer.Option(False, "--no-splits", help="Skip downloading split APKs."),
     no_extras: bool = typer.Option(False, "--no-extras", help="Skip downloading additional files (OBB, asset packs)."),
     dm: bool = typer.Option(False, "--dm", help="Also download the DEX metadata (.dm) file Play installs with the base APK to speed up first launch."),
+    bundle: Optional[str] = typer.Option(
+        None, "--bundle", "-b",
+        help="Also pack the downloaded APKs into bundle file(s) in the output "
+             "directory: apks, xapk, apkm (comma-separate for several). "
+             "The loose APKs are kept.",
+    ),
 ) -> None:
     """Download an APK (with splits + additional files) from Google Play."""
     archs = [a.strip() for a in arch.split(",") if a.strip()]
@@ -263,6 +277,8 @@ def download(
             f"Choose from {', '.join(VALID_ARCHS)}.[/red]"
         )
         raise typer.Exit(code=1)
+
+    bundle_formats = _parse_bundle_formats(bundle) if bundle else []
 
     locales: Optional[list[str]] = None
     if locale:
@@ -275,6 +291,7 @@ def download(
     shown_panel = False
     split_vcs: list[int] = []   # version codes that came with split APKs
     dm_names: dict[int, str] = {}  # version code -> .dm filename
+    details_by_vc: dict[int, tuple[str, str]] = {}  # vc -> (title, version_name)
 
     for arch_item in archs:
         auth_data = _require_auth(arch_item, dispenser, email=email)
@@ -303,6 +320,8 @@ def download(
             shown_panel = True
         elif len(archs) > 1:
             rprint(f"[dim]{arch_item}: vc {vc}[/dim]")
+
+        details_by_vc[vc] = (details.title, details.version_string)
 
         # ── base APK (prefer the gzipped transfer when Play offers it) ──
         base_name = f"{package}-{vc}.apk"
@@ -390,6 +409,34 @@ def download(
             files_table.add_row(spec.dest.name, _fmt(spec.dest.stat().st_size))
     console.print(files_table)
 
+    if bundle_formats:
+        bundle_files = [
+            s.dest for s in all_specs if s.dest.suffix.lower() != ".dm"
+        ]
+        try:
+            groups, excluded = classify_files(bundle_files, package_hint=package)
+            created: list[Path] = []
+            for group in groups:
+                g_title, g_version = details_by_vc.get(
+                    group.version_code or 0, ("", "")
+                )
+                g_meta = BundleMeta(title=g_title, version_name=g_version)
+                for fmt in bundle_formats:
+                    dest = output / bundle_filename(
+                        group.package, group.version_code, fmt
+                    )
+                    created.append(write_bundle(group, fmt, dest, g_meta))
+        except BundleError as exc:
+            err.print(f"[red]Bundling failed: {exc}[/red]")
+            err.print("[dim]The downloaded APKs are intact in the output directory.[/dim]")
+            raise typer.Exit(code=1)
+        rprint()
+        for created_path in created:
+            size = _fmt(created_path.stat().st_size)
+            rprint(f"[green]Bundle:[/green] [bold]{created_path.name}[/bold] [dim]({size})[/dim]")
+        for excluded_path in excluded:
+            rprint(f"[dim]Not in bundle (kept loose for adb): {excluded_path.name}[/dim]")
+
     if split_vcs:
         # Name the exact files: a bare *.apk would also sweep up any other
         # APKs (or other versions of this app) sitting in the directory,
@@ -403,6 +450,127 @@ def download(
             rprint(f"[dim]  [bold]{cmd}[/bold][/dim]")
 
     rprint("\n[green bold]Download complete![/green bold]")
+
+
+def _parse_bundle_formats(value: str) -> list[str]:
+    """Parse a comma-separated bundle format list, exiting on bad input."""
+    formats: list[str] = []
+    for raw in value.split(","):
+        fmt = raw.strip().lower().lstrip(".")
+        if not fmt:
+            continue
+        if fmt not in BUNDLE_FORMATS:
+            err.print(
+                f"[red]Unknown bundle format: {raw.strip()}. "
+                f"Choose from {', '.join(BUNDLE_FORMATS)}.[/red]"
+            )
+            raise typer.Exit(code=1)
+        if fmt not in formats:
+            formats.append(fmt)
+    if not formats:
+        err.print("[red]No bundle format given.[/red]")
+        raise typer.Exit(code=1)
+    return formats
+
+
+# ── pack ────────────────────────────────────────────────────────────────────
+
+
+@app.command()
+def pack(
+    paths: list[Path] = typer.Argument(
+        ..., help="A gplaydl output directory, or APK/OBB files to bundle."
+    ),
+    bundle_format: str = typer.Option(
+        "apks", "--format", "-f",
+        help="Bundle format(s), comma-separated: apks, xapk, apkm.",
+    ),
+    output: Optional[Path] = typer.Option(
+        None, "--output", "-o",
+        help="Output directory, or the bundle file path when exactly one "
+             "bundle is produced.",
+    ),
+    package: Optional[str] = typer.Option(
+        None, "--package",
+        help="Package name, if it cannot be inferred from the filenames.",
+    ),
+    version_name: Optional[str] = typer.Option(
+        None, "--version-name",
+        help="Version name for bundle metadata (e.g. 1.2.3).",
+    ),
+) -> None:
+    """Pack already-downloaded APKs into .apks/.xapk/.apkm bundle(s)."""
+    formats = _parse_bundle_formats(bundle_format)
+
+    files: list[Path] = []
+    single_dir: Optional[Path] = None
+    for path in paths:
+        if path.is_dir():
+            if len(paths) == 1:
+                single_dir = path
+            files.extend(
+                sorted(
+                    entry for entry in path.iterdir()
+                    if entry.is_file()
+                    and entry.suffix.lower() in (".apk", ".obb", ".dm")
+                )
+            )
+        elif path.is_file():
+            files.append(path)
+        else:
+            err.print(f"[red]Path not found: {path}[/red]")
+            raise typer.Exit(code=1)
+
+    if not files:
+        err.print("[red]No .apk/.obb files found to bundle.[/red]")
+        raise typer.Exit(code=1)
+
+    try:
+        groups, excluded = classify_files(files, package_hint=package or "")
+    except BundleError as exc:
+        err.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1)
+
+    file_mode = (
+        output is not None
+        and output.suffix.lower() in (".apks", ".xapk", ".apkm")
+    )
+    meta = BundleMeta(version_name=version_name or "")
+    created: list[Path] = []
+    try:
+        if file_mode:
+            assert output is not None
+            wanted = output.suffix.lower().lstrip(".")
+            if len(groups) * len(formats) != 1:
+                err.print(
+                    "[red]--output as a file path works only when a single "
+                    "bundle is produced; pass a directory instead.[/red]"
+                )
+                raise typer.Exit(code=1)
+            if wanted not in formats:
+                err.print(
+                    f"[red]--output ends in .{wanted} but --format is "
+                    f"{','.join(formats)}.[/red]"
+                )
+                raise typer.Exit(code=1)
+            created.append(write_bundle(groups[0], wanted, output, meta))
+        else:
+            out_dir = output or single_dir or Path(".")
+            for group in groups:
+                for fmt in formats:
+                    dest = out_dir / bundle_filename(
+                        group.package, group.version_code, fmt
+                    )
+                    created.append(write_bundle(group, fmt, dest, meta))
+    except BundleError as exc:
+        err.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1)
+
+    for created_path in created:
+        size = _fmt(created_path.stat().st_size)
+        rprint(f"[green]Bundle:[/green] [bold]{created_path}[/bold] [dim]({size})[/dim]")
+    for excluded_path in excluded:
+        rprint(f"[dim]Not in bundle (kept loose for adb): {excluded_path.name}[/dim]")
 
 
 # ── helpers ─────────────────────────────────────────────────────────────────
