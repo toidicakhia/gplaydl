@@ -39,6 +39,37 @@ class AppDetails:
     rating: Optional[str] = None
     downloads: Optional[str] = None
     play_url: str = ""
+    splits: list[str] = field(default_factory=list)
+
+
+@dataclass
+class FileEntry:
+    """One file (base/split/OBB) in AppDetails.file (proto field 17)."""
+
+    file_type: int = 0
+    version_code: int = 0
+    size: int = 0
+    split_id: str = ""
+
+
+@dataclass
+class VersionInfo:
+    """A version code Play serves for an app (see list_versions)."""
+
+    version_code: int
+    version_string: str = ""
+    splits: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ArchInfo:
+    """Whether Play serves an app for one ABI architecture."""
+
+    arch: str
+    available: bool
+    version_code: int = 0
+    version_string: str = ""
+    splits: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -154,6 +185,14 @@ def _all_bytes(fields: list[tuple[int, int, Any]], num: int) -> list[bytes]:
     ]
 
 
+def _all_strings(fields: list[tuple[int, int, Any]], num: int) -> list[str]:
+    """Return all string occurrences of field *num*."""
+    return [
+        ProtoDecoder.decode_string(v) for fn, wt, v in fields
+        if fn == num and wt == 2
+    ]
+
+
 def _navigate(raw: bytes, *path: int) -> list[tuple[int, int, Any]]:
     """Walk a nested protobuf path, e.g. _navigate(raw, 1, 2, 4)."""
     data = raw
@@ -200,6 +239,8 @@ class _ParsedDetails:
     version_string: str = ""
     rating: Optional[str] = None
     downloads: Optional[str] = None
+    files: list[FileEntry] = field(default_factory=list)
+    split_ids: list[str] = field(default_factory=list)
 
 
 def _parse_details_proto(raw: bytes) -> _ParsedDetails:
@@ -234,6 +275,30 @@ def _parse_details_proto(raw: bytes) -> _ParsedDetails:
             result.version_string = _first_string(ad, 4)
             # Downloads: field 61 = short display (e.g. "10B+")
             result.downloads = _first_string(ad, 61) or None
+
+            # File entries (field 17): 1=fileType, 2=versionCode, 3=size.
+            # Live responses carry splitId at field 9 (as list_splits
+            # has always read it); the published finsky proto puts it at
+            # field 4, so accept either.
+            for file_b in _all_bytes(ad, 17):
+                ff = ProtoDecoder(file_b).read_all_ordered()
+                result.files.append(FileEntry(
+                    file_type=_first_int(ff, 1) or 0,
+                    version_code=_first_int(ff, 2) or 0,
+                    size=_first_int(ff, 3) or 0,
+                    split_id=_first_string(ff, 9) or _first_string(ff, 4),
+                ))
+
+            # Split ids: file entries plus AppDetails field 25 (repeated
+            # splitId strings); fall back to scanning for config.* names.
+            split_ids = {f.split_id for f in result.files if f.split_id}
+            split_ids.update(_all_strings(ad, 25))
+            if not split_ids:
+                split_pattern = re.compile(r"^config\.[a-z]")
+                for s in extract_strings(app_details_b):
+                    if split_pattern.match(s):
+                        split_ids.add(s)
+            result.split_ids = sorted(split_ids)
 
     return result
 
@@ -273,6 +338,7 @@ def get_details(package: str, auth: dict) -> AppDetails:
         rating=parsed.rating,
         downloads=parsed.downloads,
         play_url=f"https://play.google.com/store/apps/details?id={package}",
+        splits=parsed.split_ids,
     )
 
 
@@ -503,44 +569,133 @@ def get_delivery(
 
 def list_splits(package: str, auth: dict) -> list[str]:
     """Return split names from app details metadata."""
-    headers = _proto_headers(auth)
-    resp = httpx.get(f"{DETAILS_URL}?doc={package}", headers=headers, timeout=30)
-    if resp.status_code == 401:
-        raise AuthExpiredError("Auth token expired.")
-    if resp.status_code != 200:
-        raise PlayAPIError(f"Failed to fetch details (HTTP {resp.status_code})")
+    parsed = _parse_details_proto(_fetch_details_raw(package, auth))
+    return parsed.split_ids
 
-    # Navigate to AppDetails: 1 -> 2 -> 4 -> 13 -> 1
-    doc_fields = _navigate(resp.content, 1, 2, 4)
-    if not doc_fields:
-        return []
 
-    splits: set[str] = set()
-    doc_details_b = _first_bytes(doc_fields, 13)
-    if not doc_details_b:
-        return []
+# ---------------------------------------------------------------------------
+# Versions / architectures available
+# ---------------------------------------------------------------------------
+# The FDFE details response carries no version-history catalogue: it only
+# contains the version(s) Play serves to the token's device profile (the
+# AppDetails versionCode plus each file entry's versionCode, normally one
+# code). Older codes Play still hosts are not enumerable from this API --
+# you must already know the code to download one. Probing details with
+# tokens for different device kinds (see the CLI's list-versions /
+# check-arch commands) surfaces the distinct codes Play actually serves
+# (e.g. an old-Android profile gets the last build supporting its SDK, a
+# Wear OS profile gets the watch build).
 
-    dd = ProtoDecoder(doc_details_b).read_all_ordered()
-    app_details_b = _first_bytes(dd, 1)
-    if not app_details_b:
-        return []
+ABI_ARCHS = ("arm64", "armv7", "x86", "x86_64")
 
-    ad = ProtoDecoder(app_details_b).read_all_ordered()
+# config.<suffix> split suffix -> gplaydl --arch value. An armeabi-v7a
+# device runs armeabi native libraries, so a config.armeabi split counts
+# as armv7 availability.
+_ABI_SPLIT_SUFFIX_TO_ARCH = {
+    "arm64_v8a": "arm64",
+    "armeabi_v7a": "armv7",
+    "armeabi": "armv7",
+    "x86": "x86",
+    "x86_64": "x86_64",
+}
 
-    # file entries (field 17 in AppDetails, each with splitId at field 9)
-    for file_b in _all_bytes(ad, 17):
-        ff = ProtoDecoder(file_b).read_all_ordered()
-        sid = _first_string(ff, 9)
-        if sid:
-            splits.add(sid)
 
-    if not splits:
-        split_pattern = re.compile(r"^config\.[a-z]")
-        for s in extract_strings(app_details_b):
-            if split_pattern.match(s):
-                splits.add(s)
+def archs_from_splits(splits: list[str]) -> list[str]:
+    """Return the ABI architectures covered by *splits*, in ABI_ARCHS order."""
+    found = set()
+    for split in splits:
+        if split.startswith("config."):
+            arch = _ABI_SPLIT_SUFFIX_TO_ARCH.get(split[len("config."):])
+            if arch:
+                found.add(arch)
+    return [arch for arch in ABI_ARCHS if arch in found]
 
-    return sorted(splits)
+
+def _arch_availability(splits: list[str]) -> dict[str, bool]:
+    present = set(archs_from_splits(splits))
+    if present:
+        return {arch: arch in present for arch in ABI_ARCHS}
+    # No ABI splits in the served set: a universal base APK (or density /
+    # language splits only) serves every architecture.
+    return {arch: True for arch in ABI_ARCHS}
+
+
+def _fetch_parsed_details(package: str, auth: dict) -> _ParsedDetails:
+    parsed = _parse_details_proto(_fetch_details_raw(package, auth))
+    served_codes = {parsed.version_code}
+    served_codes.update(f.version_code for f in parsed.files)
+    served_codes.discard(0)
+    if not parsed.docid or not served_codes:
+        # Play returns a stub doc (docid present, versionCode 0, no file
+        # entries) for apps it does not serve to this profile -- e.g. a
+        # TV-only app looked up with a phone token -- so a docid alone
+        # does not mean a version was served.
+        raise AppNotAvailableError(
+            "App not found or no version served to this device profile."
+        )
+    return parsed
+
+
+def list_versions(package: str, auth: dict) -> list[VersionInfo]:
+    """List the version code(s) Play serves for *package* to this profile.
+
+    Normally a single entry (the latest version compatible with the
+    token's device). There is no API to enumerate historical versions;
+    probe with tokens for other device kinds to find other served codes.
+    """
+    parsed = _fetch_parsed_details(package, auth)
+    version_codes = {parsed.version_code}
+    version_codes.update(f.version_code for f in parsed.files)
+    version_codes.discard(0)
+    return [
+        VersionInfo(
+            version_code=vc,
+            version_string=(
+                parsed.version_string if vc == parsed.version_code else ""
+            ),
+            splits=list(parsed.split_ids),
+        )
+        for vc in sorted(version_codes, reverse=True)
+    ]
+
+
+def available_archs(package: str, auth: dict) -> dict[str, ArchInfo]:
+    """Check which ABI architectures a served version covers.
+
+    Derived from the config splits of the version served to this token's
+    profile: if it ships ABI splits, only those architectures are
+    available; a universal build (no ABI splits) serves every ABI_ARCHS.
+    TV/Wear OS are form factors, not ABIs, and cannot be inferred this
+    way -- probe details with a TV/Wear token instead.
+    """
+    parsed = _fetch_parsed_details(package, auth)
+    availability = _arch_availability(parsed.split_ids)
+    return {
+        arch: ArchInfo(
+            arch=arch,
+            available=availability[arch],
+            version_code=parsed.version_code,
+            version_string=parsed.version_string,
+            splits=list(parsed.split_ids),
+        )
+        for arch in ABI_ARCHS
+    }
+
+
+def check_arch(package: str, arch: str, auth: dict) -> ArchInfo:
+    """Check one ABI architecture (arm64, armv7, x86, x86_64) for *package*.
+
+    Raises ValueError for tv/wear: availability of those form factors
+    cannot be derived from a served version's splits.
+    """
+    arch = arch.strip().lower()
+    if arch not in ABI_ARCHS:
+        raise ValueError(
+            f"check_arch() supports ABI architectures {ABI_ARCHS}, got "
+            f"{arch!r}. For tv/wear, fetch details with a tv/wear token: "
+            "success means Play serves the app to that form factor."
+        )
+    return available_archs(package, auth)[arch]
 
 
 # ---------------------------------------------------------------------------

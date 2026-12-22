@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import typer
 from rich import print as rprint
@@ -13,10 +14,12 @@ from rich.table import Table
 
 from gplaydl import __version__
 from gplaydl.api import (
+    AppDetails,
     AppNotAvailableError,
     AppNotSupportedError,
     AuthExpiredError,
     PlayAPIError,
+    archs_from_splits,
     get_delivery,
     get_details,
     list_splits as api_list_splits,
@@ -42,7 +45,12 @@ from gplaydl.bundle import (
 )
 from gplaydl.download import DownloadError, DownloadSpec, download_batch
 from gplaydl.onboarding import ensure_linked, link as run_link
-from gplaydl.profiles import ABI_TOKENS, get_compat_profiles, get_discovery_profiles
+from gplaydl.profiles import (
+    ABI_TOKENS,
+    get_compat_profiles,
+    get_discovery_profiles,
+    get_priority_profiles,
+)
 
 VALID_ARCHS = tuple(ABI_TOKENS) + ("tv", "wear")  # arm64, armv7, x86, x86_64, tv, wear
 MAX_COMPAT_RETRIES = 6
@@ -235,6 +243,132 @@ def list_splits_cmd(
         table.add_row(str(i), name)
     console.print(table)
     rprint(f"\n[dim]Total: {len(splits)} splits[/dim]")
+
+@app.command("check-arch")
+def check_arch_cmd(
+    package: str = typer.Argument(..., help="Package name."),
+    arch: str = typer.Option(
+        ",".join(VALID_ARCHS), "--arch", "-a",
+        help="Architecture(s) to check, comma-separated (default: all).",
+    ),
+    dispenser: Optional[str] = typer.Option(None, "--dispenser", "-d", help="Custom dispenser URL."),
+    email: Optional[str] = typer.Option(None, "--email", "-e", help="Pick a specific account by address when you linked several."),
+) -> None:
+    """Check which architectures Google Play serves an app for."""
+    archs = _parse_arch_list(arch)
+    probes = _probe_details(package, archs, dispenser, email, include_old=False)
+    by_arch = {p.arch: p for p in probes}
+
+    # A successful details response for one architecture also proves the
+    # ABIs in its split list (e.g. an arm64 token's details list the x86_64
+    # split too), even if that architecture's own probe could not mint a
+    # token. TV/Wear have no splits to derive from: probe-only.
+    split_archs: set[str] = set()
+    split_source: dict[str, _Probe] = {}
+    for probe in probes:
+        if probe.details:
+            for derived in archs_from_splits(probe.details.splits):
+                split_archs.add(derived)
+                split_source.setdefault(derived, probe)
+
+    table = Table(title=f"Architectures for {package}")
+    table.add_column("Arch", style="bold")
+    table.add_column("Available")
+    table.add_column("Version")
+    table.add_column("Served by / error")
+    for arch_item in archs:
+        probe = by_arch[arch_item]
+        if probe.details:
+            version = _version_label(probe.details)
+            table.add_row(
+                arch_item, "[green]yes[/green]", version, probe.profile_name,
+            )
+        elif arch_item in split_archs:
+            source = split_source[arch_item]
+            assert source.details is not None
+            table.add_row(
+                arch_item, "[green]yes[/green]",
+                _version_label(source.details),
+                f"split of version served to {source.label}",
+            )
+        else:
+            table.add_row(
+                arch_item, "[red]no[/red]", "—",
+                probe.error or probe.profile_name,
+            )
+    console.print(table)
+    rprint(
+        "[dim]Each architecture is probed with a current device token for "
+        "it; split-derived rows come from a version another probe was "
+        "served.[/dim]"
+    )
+
+
+@app.command("list-versions")
+def list_versions_cmd(
+    package: str = typer.Argument(..., help="Package name."),
+    dispenser: Optional[str] = typer.Option(None, "--dispenser", "-d", help="Custom dispenser URL."),
+    email: Optional[str] = typer.Option(None, "--email", "-e", help="Pick a specific account by address when you linked several."),
+) -> None:
+    """List the version codes Google Play serves for an app.
+
+    Play exposes no version history: this probes details with a current
+    and an old-Android device token per architecture (arm64, armv7, x86,
+    x86_64, tv, wear) and lists the distinct version codes actually
+    served. Older codes Play still hosts can be downloaded with
+    `download -v` when you already know the code.
+    """
+    probes = _probe_details(
+        package, list(VALID_ARCHS), dispenser, email, include_old=True
+    )
+
+    versions: dict[int, dict] = {}
+    for probe in probes:
+        if not probe.details or not probe.details.version_code:
+            continue
+        entry = versions.setdefault(
+            probe.details.version_code,
+            {
+                "version_string": "",
+                "served_to": [],
+                "splits": [],
+            },
+        )
+        if probe.details.version_string and not entry["version_string"]:
+            entry["version_string"] = probe.details.version_string
+        if probe.label not in entry["served_to"]:
+            entry["served_to"].append(probe.label)
+        if probe.details.splits and not entry["splits"]:
+            entry["splits"] = probe.details.splits
+
+    if not versions:
+        err.print(
+            f"[red]No version of {package} was served to any probed "
+            "device profile.[/red]"
+        )
+        for probe in probes:
+            if probe.error:
+                rprint(f"[dim]{probe.label}: {probe.error}[/dim]")
+        raise typer.Exit(code=1)
+
+    table = Table(title=f"Versions served for {package}")
+    table.add_column("Version code", style="bold")
+    table.add_column("Version")
+    table.add_column("Served to")
+    table.add_column("Splits")
+    for vc in sorted(versions, reverse=True):
+        entry = versions[vc]
+        table.add_row(
+            str(vc),
+            entry["version_string"] or "—",
+            ", ".join(entry["served_to"]),
+            f"{len(entry['splits'])}" if entry["splits"] else "—",
+        )
+    console.print(table)
+    rprint(
+        "[dim]Play has no version catalogue; these are the codes served to "
+        "the probed profiles (current + old-Android per architecture).[/dim]"
+    )
 
 
 # ── download ────────────────────────────────────────────────────────────────
@@ -575,6 +709,151 @@ def pack(
 
 # ── helpers ─────────────────────────────────────────────────────────────────
 
+
+def _parse_arch_list(value: str) -> list[str]:
+    """Parse a comma-separated --arch list for check-arch (accepts 'all')."""
+    archs: list[str] = []
+    for raw in value.split(","):
+        item = raw.strip().lower()
+        if not item:
+            continue
+        wanted = list(VALID_ARCHS) if item == "all" else [item]
+        for arch_item in wanted:
+            if arch_item not in VALID_ARCHS:
+                err.print(
+                    f"[red]Unknown architecture: {arch_item}. "
+                    f"Choose from {', '.join(VALID_ARCHS)}.[/red]"
+                )
+                raise typer.Exit(code=1)
+            if arch_item not in archs:
+                archs.append(arch_item)
+    if not archs:
+        err.print("[red]No architecture given.[/red]")
+        raise typer.Exit(code=1)
+    return archs
+
+
+def _version_label(details: AppDetails) -> str:
+    if details.version_string and details.version_code:
+        return f"{details.version_string} ({details.version_code})"
+    return details.version_string or (str(details.version_code) if details.version_code else "—")
+
+
+@dataclass
+class _Probe:
+    """One details probe against one device profile kind."""
+
+    label: str  # e.g. "arm64" or "arm64 (old)"
+    arch: str
+    profile_name: str
+    details: Optional[AppDetails] = None
+    error: str = ""
+
+
+def _run_probe(
+    package: str,
+    label: str,
+    arch: str,
+    profile_name: str,
+    make_auth: Callable[[bool], Optional[dict]],
+) -> _Probe:
+    """Run one details probe; never raises (failures land in .error)."""
+    auth = make_auth(False)
+    if not auth:
+        return _Probe(
+            label, arch, profile_name, None,
+            "no token available for this device profile",
+        )
+    try:
+        with console.status(f"Probing [bold]{label}[/bold]..."):
+            details = get_details(package, auth)
+    except AuthExpiredError:
+        auth = make_auth(True)
+        if not auth:
+            return _Probe(
+                label, arch, profile_name, None,
+                "auth token expired and refresh failed",
+            )
+        try:
+            with console.status(f"Probing [bold]{label}[/bold]..."):
+                details = get_details(package, auth)
+        except PlayAPIError as exc:
+            return _Probe(label, arch, profile_name, None, str(exc))
+    except PlayAPIError as exc:
+        return _Probe(label, arch, profile_name, None, str(exc))
+    if not details.version_code:
+        # Stub doc: Play knows the app but serves no version to this
+        # profile (versionCode 0, no files) -- not an available arch.
+        return _Probe(
+            label, arch, profile_name, None,
+            "no version served to this profile",
+        )
+    return _Probe(label, arch, profile_name, details)
+
+
+def _probe_details(
+    package: str,
+    archs: list[str],
+    dispenser: Optional[str],
+    email: Optional[str],
+    *,
+    include_old: bool,
+) -> list[_Probe]:
+    """Probe app details with a current token per architecture.
+
+    With *include_old*, also probe the most compatible (lowest-SDK)
+    profile per architecture, which Play may serve an older version to.
+    A failing probe is recorded, not raised: other kinds may still serve
+    the app.
+    """
+    ensure_linked(console, dispenser)
+    probes: list[_Probe] = []
+    for arch_item in archs:
+        def priority_auth(
+            force: bool = False, _arch: str = arch_item
+        ) -> Optional[dict]:
+            try:
+                return ensure_auth(
+                    arch=_arch, dispenser_url=dispenser,
+                    force_refresh=force, email=email,
+                )
+            except DispenserError:
+                return None
+
+        probes.append(
+            _run_probe(
+                package, arch_item, arch_item,
+                f"current {arch_item} profile", priority_auth,
+            )
+        )
+
+        if not include_old:
+            continue
+        compat = get_compat_profiles(arch_item)
+        priority = get_priority_profiles(arch_item)
+        if not compat or (priority and compat[0][0] == priority[0][0]):
+            continue
+        key, profile = compat[0]
+
+        def compat_auth(
+            force: bool = False, _profile: dict = profile
+        ) -> Optional[dict]:
+            # Tokens for a specific profile are minted fresh each call;
+            # *force* (auth-expired retry) just mints another one.
+            try:
+                return fetch_token_for_profile(
+                    _profile, dispenser_url=dispenser, email=email
+                )
+            except DispenserError:
+                return None
+
+        probes.append(
+            _run_probe(
+                package, f"{arch_item} (old)", arch_item,
+                profile.get("UserReadableName", key), compat_auth,
+            )
+        )
+    return probes
 
 def _acquire(
     package: str,

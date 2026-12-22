@@ -21,6 +21,7 @@ Prefer a browser? Use [gplaydl web](https://gplaydl.com), or view its
 - Every APK verified against the SHA-256 Google Play declares for it
 - Language splits on demand, and re-runs fetch only what is missing
 - Optional one-file bundles (`.apks` / `.xapk` / `.apkm`) packed from the download
+- Probe which version codes and architectures Play serves (`list-versions`, `check-arch`)
 - Pure-Python protobuf decoding
 - Live progress bars, plus `search`, `info` and `list-splits` for browsing
 
@@ -246,6 +247,37 @@ gplaydl search "file manager" --limit 5   # find apps by name
 gplaydl list-splits com.whatsapp          # see splits without downloading
 ```
 
+### `list-versions` and `check-arch`
+
+```bash
+gplaydl list-versions com.whatsapp   # version codes Play actually serves
+gplaydl check-arch com.whatsapp      # which architectures are served
+gplaydl check-arch com.whatsapp -a arm64,tv   # just these two
+```
+
+Google Play exposes no version-history catalogue: the details response only
+contains the version(s) served to the requesting device profile. So
+`list-versions` probes details with a current device token per architecture
+(arm64, armv7, x86, x86_64, tv, wear) plus the most compatible old-Android
+profile per architecture — Play serves older Android versions the last build
+that still runs on them, and TV/Wear builds often carry their own version
+codes — and lists the distinct codes found. An older code Play still hosts
+but no probed profile is served can still be downloaded with
+`download -v <code>` if you already know it.
+
+`check-arch` probes each requested architecture with a current token for it
+(an app Play only serves to arm64 devices returns no served version — a stub
+details doc with versionCode 0 — to an armv7 token), and also credits architectures found in the split list of a served
+version (e.g. its `config.x86_64` split). Reported versions are taken from
+the same details responses.
+
+The same checks are available as library calls in `gplaydl.api`:
+`list_versions(package, auth)` returns the `VersionInfo` entries for one
+token's profile, `available_archs(package, auth)` returns an `ArchInfo` per
+ABI architecture derived from that version's splits (a universal build with
+no ABI splits serves every ABI), and `check_arch(package, arch, auth)` checks
+a single ABI. TV/Wear are form factors, not ABIs, so they cannot be derived
+from splits — the CLI probes above cover them.
 ## Multiple accounts and purchased apps
 
 You can add several accounts in the app. By default gplaydl rotates through them; pass `--email` to pick one, which is also how you download apps tied to a specific account:
